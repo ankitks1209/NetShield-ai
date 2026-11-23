@@ -35,6 +35,7 @@ Run from the repository root, using a **new output directory** for each run:
 
 ```bash
 backend/venv/bin/python ml/train_flow_candidate.py --output ml/artifacts/my-flow-run
+backend/venv/bin/python ml/improve_flow_candidate.py --output ml/artifacts/my-flow-comparison
 backend/venv/bin/python ml/train_csv_benchmarks.py --dataset unsw-nb15 --output ml/artifacts/my-unsw-run
 backend/venv/bin/python ml/train_csv_benchmarks.py --dataset cicids2017 --output ml/artifacts/my-cicids-run
 ```
@@ -44,6 +45,7 @@ Each run saves a fitted preprocessing/classifier pipeline and an `evaluation.jso
 | Experiment | Evaluation scope | Attack recall at selected threshold | False-positive rate | Other result |
 | --- | --- | --- | --- | --- |
 | Four-feature flow candidate | 72,513 supported TCP/UDP/ICMP rows from the official UNSW holdout | 36.38% | 5.75% | All declared offline acceptance checks failed |
+| Flow interactions comparison | Same 72,513 official UNSW benchmark rows; previously inspected | 44.52% | 6.39% | More detections and false alarms; all acceptance checks still fail |
 | Full-feature UNSW CSV | All 82,332 official test records | 86.27% | 3.19% | Standard multiclass argmax accuracy: 68.52% |
 | Full-feature CICIDS CSV | 24,773 rows from an internal grouped holdout of a per-class sample | 99.92% | 1.39% | Standard multiclass argmax accuracy: 99.04%; sample-specific |
 
@@ -51,9 +53,25 @@ These results measure different operating rules: binary attack thresholding and 
 
 The minimal flow contract contains measured duration in seconds, transport, originator packet count, and responder packet count. It deliberately excludes byte-count substitutions, IPs, row IDs, labels, service names, and incompatible connection-state codes. Matching broad field meanings across Argus/UNSW and Zeek does not prove extractor equivalence. Missing values, unsupported transports, and incomplete capture evidence produce abstentions. Current live observations lack independent attack labels, so no live precision/recall is claimed.
 
+The interaction experiment compares a fixed three-model roster using disjoint fit, model-selection, and threshold-calibration groups from the original training CSV. Threshold calibration happens after choosing the model, with no refitting afterward. The selection rule maximizes attack recall under an empirical 1% selection false-positive budget. Log packet balances, smoothed rates, direction shares, and zero-duration flags are calculated inside the exported pipeline from the same measured inputs; they add no new sensor information. The selected forest scored 17.80% selection recall versus 11.50% for the original forest on the same split. At independently calibrated thresholds, benchmark recall was 44.52% versus 25.21%, while false-positive rates rose from 4.74% to 6.39%. These are tradeoffs, not a production improvement. The earlier v1 result uses a different fit/validation split. The official test file has been inspected across experiments and is now a regression benchmark, not a fresh blind test. Full comparisons are in `ml/artifacts/zeek-flow-geometry-v1/evaluation.json`.
+
+The live mapping is deliberately narrow:
+
+| Training input | Zeek measurement | Runtime handling |
+| --- | --- | --- |
+| UNSW `dur` | `duration`, in seconds | Missing duration abstains; never fabricated as zero |
+| UNSW `spkts` / `dpkts` | `orig_pkts` / `resp_pkts` | Preserve originator/responder direction and whole packet counts |
+| UNSW `proto` | `proto` | TCP/UDP/ICMP only |
+| No byte feature | `orig_bytes` / `resp_bytes` and `orig_ip_bytes` / `resp_ip_bytes` | Preserve payload and IP counts separately; no assumed UNSW equivalence |
+| No model feature | `missed_bytes` | Missing/nonzero counter abstains; zero does not prove lossless capture |
+
+Zeek defines [payload and IP byte counts separately](https://docs.zeek.org/en/v8.0.6/scripts/base/protocols/conn/main.zeek.html); the [UNSW authors describe a feature-generation pipeline using Argus, Bro-IDS, and custom algorithms](https://research.unsw.edu.au/projects/unsw-nb15-dataset). Similar column names alone do not establish compatible measurements. Integration tests run the locally installed Zeek on synthetic UDP exchanges and TCP handshakes with a retransmission, then verify the actual payload bytes, IP bytes, directional packet counts, and model inputs in both JSON and TSV logs. This verifies those fixtures, not all flow-boundary behavior or detection accuracy.
+
 For local **shadow-only** observation, set `FLOW_MODEL_MODE=shadow` and `FLOW_MODEL_DIR` to the absolute candidate directory before starting the backend. Defaults remain disabled. For Compose, set `FLOW_MODEL_HOST_DIR` and add `-f compose.flow-model.yml` after the base and Zeek override files. The authenticated `/api/models/flow-candidate` endpoint exposes the loaded candidate's status and evaluation. Checksums, feature contract, and recorded library versions must match before loading the trusted artifact. Shadow scores are stored as nested telemetry and cannot set a live verdict, create an incident, or dispatch a notification. There is no active-production candidate mode.
 
 For a saved Zeek log, run `ml/observe_flow_candidate.py --model-dir <candidate-directory> --conn-log <conn.log> --output <aggregate-report.json>` with the backend Python interpreter. The verified 94-flow live observation produced 93 candidate scores and one abstention for a missing duration. Those flows are unlabeled; the candidate's labels do not establish correctness or live accuracy. Aggregate counts are saved in `ml/artifacts/zeek-flow-v1/shadow-observation.json`, without endpoint addresses or individual flow identifiers.
+
+The interaction candidate's observation of the same saved log also scored 93 flows and abstained once. It assigned three candidate attack labels; these are unverified observations, not confirmed threats or measured false positives. Its aggregate report is in `ml/artifacts/zeek-flow-geometry-v1/shadow-observation.json`. Custom preprocessing code must match its recorded checksum before the runtime loads the artifact. Invalid probability shape, range, finiteness, or normalization returns unavailable instead of a candidate verdict. Defaults and the deployed legacy models remain unchanged.
 
 The newly trained full-feature CSV models are benchmark artifacts only. The existing Random Forest/XGBoost runtime models and Apple-style UI are preserved. New production model selection and live activation require separate validation.
 
@@ -196,8 +214,8 @@ Docker configuration was reviewed statically in this development environment; Do
 
 ## Next milestones
 
-1. Reproduce training and held-out evaluation, preserve the UNSW official split, remove row identifiers as learning features, export preprocessing with each estimator, and publish per-class recall/F1, confusion matrices, false-positive rates, and artifact/runtime versions.
-2. Train/evaluate against the exact Zeek feature contract before enabling live attack verdicts.
+1. CSV benchmark/export reproduction and the first flow-model comparison are complete. The narrow flow candidates still fail their offline gates. Expand measured information only after verifying extraction semantics; preserve the current four-field baseline as a regression reference.
+2. Validate a candidate using independent labeled Zeek traffic and a fresh evaluation protocol before enabling live attack verdicts. Saved unlabeled observations and previously inspected CSV benchmarks do not satisfy this milestone.
 3. Complete live-interface sustained validation, retention enforcement, schema migrations, backup/restore verification, least-privilege database provisioning, and shared multi-instance coordination. Capture health ingestion is implemented; live capture capacity still needs measurement on the intended deployment.
 4. Complete real invitations/MFA and controlled response integrations only with their full backend lifecycle.
 

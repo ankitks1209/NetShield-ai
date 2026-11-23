@@ -166,3 +166,13 @@ class ShadowArtifactTests(unittest.TestCase):
         with patch.object(candidate.bundle['pipeline'], 'predict_proba', side_effect=ValueError('broken')), self.assertLogs('flow_candidate', level='ERROR'):
             result = candidate.score(flow)
         self.assertEqual(result['status'], 'unavailable')
+
+    def test_invalid_probability_shape_or_normalization_never_becomes_a_verdict(self):
+        candidate = FlowCandidate(); candidate.load(self.directory, 'shadow')
+        flow = {'Flow Duration': 10, 'Fwd Packets': 100, 'Bwd Packets': 100, 'Protocol': 'UDP', 'missed_bytes': 0}
+        for output in [np.array([[.2, .2]]), np.array([[1.0]]),
+                       np.array([[float('nan'), .5]]), np.array([[-.1, 1.1]])]:
+            with self.subTest(output=output), patch.object(candidate.bundle['pipeline'], 'predict_proba', return_value=output), self.assertLogs('flow_candidate', level='ERROR'):
+                result = candidate.score(flow)
+            self.assertEqual(result['status'], 'unavailable')
+            self.assertNotIn('candidate_attack', result)

@@ -14,6 +14,7 @@ import sklearn
 from sklearn.exceptions import InconsistentVersionWarning
 
 from flow_features import FEATURES, FEATURE_SCHEMA_VERSION, InvalidFlow, from_zeek
+import flow_geometry
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +43,11 @@ class FlowCandidate:
                 raise ValueError('Artifact checksum does not match its evaluation')
             if report['schema_version'] != FEATURE_SCHEMA_VERSION or report['features'] != FEATURES:
                 raise ValueError('Feature contract does not match the runtime')
+            preprocessing = report.get('preprocessing')
+            if preprocessing is not None:
+                if (preprocessing.get('name') != flow_geometry.GEOMETRY_VERSION or
+                        preprocessing.get('code_sha256') != hashlib.sha256(Path(flow_geometry.__file__).read_bytes()).hexdigest()):
+                    raise ValueError('Preprocessing implementation does not match its evaluation')
             runtime = {'sklearn': sklearn.__version__, 'numpy': np.__version__, 'pandas': pd.__version__, 'joblib': joblib.__version__}
             if any(report['runtime'].get(key) != value for key, value in runtime.items()):
                 raise ValueError('Candidate requires its recorded library versions')
@@ -51,6 +57,8 @@ class FlowCandidate:
                 bundle = joblib.load(artifact)
             for key in ['schema_version', 'features', 'model_version', 'threshold', 'runtime']:
                 if bundle[key] != report[key]: raise ValueError('Artifact metadata does not match its evaluation')
+            if bundle.get('preprocessing') != preprocessing:
+                raise ValueError('Artifact preprocessing does not match its evaluation')
             classes = list(bundle['pipeline'].classes_)
             if 'Normal' not in classes or len(classes) < 2:
                 raise ValueError('Candidate requires normal and attack classes')
@@ -79,10 +87,13 @@ class FlowCandidate:
             return {'status': 'abstained', 'reason': str(exc)}
         start = time.perf_counter()
         try:
-            probabilities = self.bundle['pipeline'].predict_proba(pd.DataFrame([features], columns=FEATURES))[0]
-            if not np.isfinite(probabilities).all() or ((probabilities < 0) | (probabilities > 1)).any():
-                raise ValueError('Invalid candidate score')
             classes = list(self.bundle['pipeline'].classes_)
+            probabilities = np.asarray(self.bundle['pipeline'].predict_proba(pd.DataFrame([features], columns=FEATURES)), dtype=float)
+            if (probabilities.shape != (1, len(classes)) or not np.isfinite(probabilities).all() or
+                    ((probabilities < 0) | (probabilities > 1)).any() or
+                    not np.isclose(probabilities.sum(), 1, rtol=0, atol=1e-6)):
+                raise ValueError('Invalid candidate score')
+            probabilities = probabilities[0]
             attack_score = float(1 - probabilities[classes.index('Normal')])
             candidate_attack = attack_score >= self.bundle['threshold']
             attack_indices = [i for i, name in enumerate(classes) if name != 'Normal']
