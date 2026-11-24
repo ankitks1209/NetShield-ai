@@ -35,6 +35,7 @@ from security import get_current_user, normalize_role, require_admin
 from traffic import broker, router as traffic_router
 from notifications import notification_worker, webhook_url
 from flow_candidate import flow_candidate
+from evaluations import read_evaluation, REPORTS
 
 logger = logging.getLogger(__name__)
 
@@ -193,6 +194,16 @@ def get_model_metrics(dataset: str):
     if not path.is_file(): raise HTTPException(404, 'Saved benchmark is unavailable')
     return {**json.loads(path.read_text()), 'provenance': 'Legacy saved benchmark; evaluation has not been reproduced'}
 
+@api.get('/model-evaluations/{dataset}')
+def get_model_evaluation(dataset: str):
+    if dataset not in REPORTS: raise HTTPException(422, 'Select a CICIDS2017 or UNSW-NB15 CSV benchmark')
+    try:
+        return read_evaluation(settings.evaluation_dir, dataset)
+    except FileNotFoundError:
+        raise HTTPException(404, 'Reproduced benchmark report is not installed')
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(503, 'Benchmark report is invalid or incomplete')
+
 def alert_query(include_simulated=False):
     return {} if include_simulated else {'simulated': {'$ne': True}}
 
@@ -263,6 +274,21 @@ def get_network_stats():
 
 @api.get('/network/status')
 def network_status():
+    return {'status': 'success', 'sources': broker.snapshot()}
+
+@api.post('/network/sources/{dataset}/{action}')
+async def control_source(dataset: str, action: str, admin: User = Depends(require_admin), db: Session = Depends(get_db)):
+    if dataset not in broker.state or action not in {'start', 'stop'}:
+        raise HTTPException(422, 'Choose a supported monitoring source and start or stop')
+    try:
+        if action == 'start': await broker.start_source(dataset)
+        else: await broker.stop_source(dataset)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc))
+    def save_audit():
+        audit(db, admin, f'SOURCE_{action.upper()}', dataset)
+        db.commit()
+    await asyncio.to_thread(save_audit)
     return {'status': 'success', 'sources': broker.snapshot()}
 
 @api.get('/alerts/trends')

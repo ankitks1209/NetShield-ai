@@ -1,10 +1,12 @@
-import { useContext } from 'react';
+import { useContext, useState } from 'react';
 import { useOutletContext } from 'react-router-dom';
 import { TrafficContext } from '../context/traffic';
 import { Chart as ChartJS, CategoryScale, LinearScale, PointElement, LineElement, Title, Tooltip, Filler, Legend } from 'chart.js';
 import { Line } from 'react-chartjs-2';
 import ProtocolBreakdown from '../components/ProtocolBreakdown';
 import { motion } from 'framer-motion';
+import { apiFetch } from '../services/api';
+import { useAuth } from '../context/auth';
 
 ChartJS.register(CategoryScale, LinearScale, PointElement, LineElement, Title, Tooltip, Filler, Legend);
 
@@ -18,7 +20,24 @@ const NetworkTraffic = () => {
   const { theme } = useOutletContext() || { theme: 'dark' };
   const isDark = theme === 'dark';
 
-  const { selectedDataset, setSelectedDataset, packets, chartData, status, stats, error } = useContext(TrafficContext);
+  const { selectedDataset, setSelectedDataset, packets, chartData, status, stats, sourceStatus, error } = useContext(TrafficContext);
+  const { user } = useAuth();
+  const isAdmin = user?.role === 'administrator';
+  const [controlling, setControlling] = useState(false);
+  const [controlError, setControlError] = useState('');
+  const [controlNotice, setControlNotice] = useState('');
+  const source = stats.sources?.[selectedDataset];
+  const sourceRunning = source?.running ?? ['running', 'starting', 'degraded', 'telemetry_only', 'waiting_for_log'].includes(sourceStatus);
+  const sourceActive = ['running', 'telemetry_only'].includes(sourceStatus);
+  const controlSource = async () => {
+    setControlling(true); setControlError(''); setControlNotice('');
+    try {
+      const action = sourceRunning ? 'stop' : 'start';
+      await apiFetch(`/api/network/sources/${selectedDataset}/${action}`, { method: 'POST' });
+      setControlNotice(action === 'start' ? 'Source started. Telemetry will update as records arrive.' : 'Source stopped. Saved records are preserved.');
+    } catch (err) { setControlError(err.message); }
+    finally { setControlling(false); }
+  };
 
   const trueAnomalyCount = stats?.totalDeviations || 0;
 
@@ -60,7 +79,7 @@ const NetworkTraffic = () => {
     const proto = rawProto === 6 ? 'TCP' : rawProto === 17 ? 'UDP' : String(rawProto).toUpperCase();
     const durationRaw = p['Flow Duration'] ?? p['dur'] ?? p['duration'];
     const duration = durationRaw == null ? 'Unavailable' : Number(durationRaw).toFixed(4);
-    const service = p['Destination Port'] || p['service'] || p['id.resp_p'] || '-';
+    const service = p['Destination Port'] ?? p['service'] ?? p['id.resp_p'] ?? '-';
 
     return { source, dest, proto, duration, service, verdict: p.ai_classification, isAnomaly: p.is_anomaly };
   };
@@ -82,10 +101,11 @@ const NetworkTraffic = () => {
           <p className={`text-[13px] ${textMuted} mt-0.5`}>Flow monitoring and dataset replay with explicit analysis status</p>
         </div>
         <div className={`flex items-center gap-3 px-4 py-2 rounded-xl transition-colors ${cardMaterial}`}>
-          <span className={`text-[12px] ${textMuted} font-medium`}>Active Mode:</span>
+          <span className={`text-[12px] ${textMuted} font-medium`}>Viewing source:</span>
           <select
             value={selectedDataset}
-            onChange={(e) => setSelectedDataset(e.target.value)}
+            disabled={controlling}
+            onChange={(e) => { setSelectedDataset(e.target.value); setControlError(''); setControlNotice(''); }}
             className={`bg-transparent text-[13px] ${textPrimary} font-semibold outline-none cursor-pointer`}
           >
             <option value="cicids2017" className={isDark ? 'bg-[#1C1C1E]' : 'bg-white'}>CICIDS2017 Dataset</option>
@@ -95,18 +115,31 @@ const NetworkTraffic = () => {
         </div>
       </div>
 
+      <div className="flex flex-wrap items-center gap-3">
+        {isAdmin && <button onClick={controlSource} disabled={controlling || !source}
+          className="px-4 py-2 bg-[#0071E3] text-white rounded-xl text-[13px] font-semibold hover:bg-[#0077ED] disabled:opacity-50">
+          {controlling ? 'Updating source…' : sourceRunning ? 'Stop source' : selectedDataset === 'live_network' ? 'Connect Zeek sensor' : 'Start dataset replay'}
+        </button>}
+        <p className={`text-[12px] ${textMuted}`}>
+          {sourceRunning ? selectedDataset === 'live_network' ? 'Reading measured Zeek flows; live attack classification is unavailable.' : 'Replaying saved dataset rows, not live traffic. These ML CSVs omit endpoint IPs.'
+            : source?.start_blocked_reason || (isAdmin ? 'Select a source, then start collection. Stopped replays resume from their next row.' : 'An administrator can start this source.')}
+        </p>
+      </div>
+      {controlNotice && <p role="status" className={`text-[12px] ${textMuted}`}>{controlNotice}</p>}
+      {controlError && <p role="alert" className="text-amber-500">{controlError}</p>}
+
       {error && <p role="alert" className="text-amber-500">{error}</p>}
 
       {/* STATS ROW */}
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 w-full">
         <motion.div {...fadeInUp} className={`${cardMaterial} p-5 transition-transform hover:scale-[1.01]`}>
           <p className={`text-[12px] font-medium tracking-wide uppercase mb-1.5 ${textMuted}`}>Current Status</p>
-          <h3 className={`text-[22px] font-semibold tracking-tight truncate ${status.includes('Active') || status.includes('Live') ? 'text-emerald-600 dark:text-emerald-500' : 'text-amber-500'}`}>{status}</h3>
+          <h3 className={`text-[22px] font-semibold tracking-tight truncate ${sourceActive ? 'text-emerald-600 dark:text-emerald-500' : 'text-amber-500'}`}>{status}</h3>
         </motion.div>
 
         <motion.div {...fadeInUp} transition={{ delay: 0.1 }} className={`${cardMaterial} p-5 transition-transform hover:scale-[1.01]`}>
-          <p className={`text-[12px] font-medium tracking-wide uppercase mb-1.5 ${textMuted}`}>Recorded incidents</p>
-          <h3 className={`text-[22px] font-semibold tracking-tight truncate ${trueAnomalyCount > 0 ? 'text-red-600 dark:text-red-500' : textPrimary}`}>{trueAnomalyCount} Detected</h3>
+          <p className={`text-[12px] font-medium tracking-wide uppercase mb-1.5 ${textMuted}`}>Saved incidents (all sources)</p>
+          <h3 className={`text-[22px] font-semibold tracking-tight truncate ${trueAnomalyCount > 0 ? 'text-red-600 dark:text-red-500' : textPrimary}`}>{trueAnomalyCount} Recorded</h3>
         </motion.div>
 
         <motion.div {...fadeInUp} transition={{ delay: 0.2 }} className={`${cardMaterial} p-5 transition-transform hover:scale-[1.01]`}>
@@ -143,7 +176,7 @@ const NetworkTraffic = () => {
         <div className="flex items-center justify-between mb-6">
           <h3 className={`font-semibold tracking-tight text-[15px] ${textPrimary}`}>Flow stream & analysis status</h3>
           <div className="flex items-center gap-2">
-             <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse" />
+             <span className={`w-2 h-2 rounded-full ${sourceActive ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'}`} />
              <span className={`text-[12px] font-medium ${textMuted}`}>{status}</span>
           </div>
         </div>
@@ -164,7 +197,7 @@ const NetworkTraffic = () => {
 
             <tbody className={`divide-y ${isDark ? 'divide-white/[0.03]' : 'divide-black/[0.05]'}`}>
               {packets.length === 0 ? (
-                <tr><td colSpan={6} className={`py-12 text-center ${textMuted}`}>Waiting for network stream...</td></tr>
+                <tr><td colSpan={6} className={`py-12 text-center ${textMuted}`}>{sourceRunning ? 'Waiting for source records…' : 'Collection is stopped. Start this source to receive flow records.'}</td></tr>
               ) : (
                 packets.map((packet, index) => {
                   const data = parsePacketData(packet);

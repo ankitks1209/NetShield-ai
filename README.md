@@ -112,13 +112,13 @@ PostgreSQL and MongoDB use named volumes. Changing initialization passwords does
 
 ### Direct local development
 
-Configure DATABASE_URL, MONGO_URI (or legacy MONGO_URL), JWT_SECRET_KEY, and explicit CORS_ORIGINS in your private environment. Settings load root `.env` and then `backend/.env` without overriding existing environment variables. Avoid conflicting MONGO_URL/MONGO_URI definitions.
+Configure DATABASE_URL, MONGO_URI (or legacy MONGO_URL), JWT_SECRET_KEY, and explicit CORS_ORIGINS in private `backend/.env` for local development. The local launcher below explicitly selects that file and normalizes the Mongo alias, so Docker-only hostnames in the root `.env` cannot override the local database connections. It binds to loopback and does not change either environment file. For deployments started directly through Uvicorn, settings still load root `.env` and then `backend/.env` without overriding existing environment variables.
 
 ```bash
 python3 -m venv backend/.venv
 backend/.venv/bin/pip install -r backend/requirements.txt
 cd backend
-.venv/bin/uvicorn main:app --host 127.0.0.1 --port 8000
+.venv/bin/python run_local.py
 ```
 
 In another terminal, from Frontend:
@@ -129,6 +129,12 @@ npm run dev
 ```
 
 Vite proxies /api and /ws to localhost:8000. VITE_API_BASE_URL is optional; if specified, it must point to the intended backend and its origin must be allowed. HTTPS pages derive wss:// automatically.
+
+In **Network Traffic**, choosing a source changes the view. An administrator can use **Start dataset replay** / **Stop source** to control the collector independently of viewers. Stop/start resumes the next CSV row within the current API process; restarting the API resets replay position, while stable event IDs prevent duplicate saved records. The default remains no collection until explicitly configured or started. CSV replay is labeled separately from live traffic; source IPs absent from ML CSVs remain unavailable. CICIDS duration is converted from microseconds to seconds for display only; model input values are preserved, following [CICFlowMeter's export implementation](https://github.com/ahlashkari/CICFlowMeter/blob/master/src/main/java/cic/cs/unb/ca/jnetpcap/BasicFlow.java).
+
+**Connect Zeek sensor** starts following an existing configured log; it does not start a privileged packet capture. Missing logs or classifier artifacts return an actionable error. Source control requires an administrator and records an account audit event. Forecasting and automatic firewall response remain explicitly unavailable.
+
+**Model Performance** has its own benchmark selector, independent of the traffic view. It reads `/api/model-evaluations/{dataset}` from the reproduced full-feature reports, including macro precision/recall and argmax accuracy. Both benchmark exports use Random Forest; these reports are distinct from the legacy deployed RF/XGBoost models and do not measure live Zeek accuracy. Compose mounts aggregate reports at `EVALUATION_DIR=/evaluations`; local development uses `ml/artifacts` by default. The legacy metrics endpoint remains separate.
 
 ## Zeek sensor configuration
 

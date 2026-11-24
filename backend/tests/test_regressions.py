@@ -288,6 +288,9 @@ class Regressions(unittest.TestCase):
                 with patch.object(traffic, 'settings', configured):
                     await broker.collect('cicids2017')
                     self.assertEqual(mongodb.packet_logs.count_documents({}), 201)
+                    # A new API process can replay the same source idempotently;
+                    # stop/start within one process now resumes instead.
+                    broker = traffic.TrafficBroker()
                     first, second = asyncio.Queue(300), asyncio.Queue(300)
                     broker.subscribers['cicids2017'].update([first, second])
                     await broker.collect('cicids2017')
@@ -296,6 +299,95 @@ class Regressions(unittest.TestCase):
                 self.assertEqual(mongodb.packet_logs.count_documents({}), 201)
                 self.assertEqual(mongodb.incident_logs.count_documents({}), 200)
         asyncio.run(exercise())
+
+    def test_source_controls_require_administrator_and_validate_prerequisites(self):
+        path = '/api/network/sources/cicids2017/start'
+        self.assertEqual(self.call('POST', path)[0], 401)
+        self.assertEqual(self.call('POST', path, token=self.token)[0], 403)
+        with tempfile.TemporaryDirectory() as directory, patch.object(traffic, 'settings', replace(traffic.settings, data_dir=Path(directory))):
+            status, body = self.call('POST', path, token=self.admin_token)
+        self.assertEqual(status, 409)
+        self.assertIn('CSV', body['detail'])
+        self.assertEqual(self.call('POST', '/api/network/sources/not-a-source/start', token=self.admin_token)[0], 422)
+
+    def test_concurrent_source_starts_create_one_worker_and_stop_cancels_it(self):
+        async def exercise():
+            broker = traffic.TrafficBroker()
+            entered = []
+            async def collect(name):
+                entered.append(name)
+                await asyncio.Event().wait()
+            with patch.object(broker, 'collect', collect):
+                await asyncio.gather(broker.start_source('cicids2017', check_ready=False), broker.start_source('cicids2017', check_ready=False))
+                await asyncio.sleep(0)
+                self.assertEqual(entered, ['cicids2017'])
+                self.assertTrue(broker.snapshot()['cicids2017']['running'])
+                await broker.stop_source('cicids2017')
+                self.assertFalse(broker.tasks)
+                self.assertEqual(broker.state['cicids2017']['status'], 'stopped')
+        asyncio.run(exercise())
+
+    def test_stopped_replay_resumes_without_reprocessing_earlier_rows(self):
+        async def exercise():
+            with tempfile.TemporaryDirectory() as directory:
+                Path(directory, 'cicids2017_clean.csv').write_text('feature,Label\n0,BENIGN\n1,ATTACK\n2,ATTACK\n')
+                broker = traffic.TrafficBroker()
+                configured = replace(traffic.settings, data_dir=Path(directory), replay_interval=.05)
+                with patch.object(traffic, 'settings', configured):
+                    await broker.start_source('cicids2017')
+                    async def first_row():
+                        while broker.state['cicids2017']['processed'] < 1: await asyncio.sleep(.001)
+                    await asyncio.wait_for(first_row(), 2)
+                    await broker.stop_source('cicids2017')
+                    self.assertEqual(broker.state['cicids2017']['next_row_index'], 1)
+                    await broker.start_source('cicids2017')
+                    await asyncio.wait_for(broker.tasks['cicids2017'], 2)
+                self.assertEqual(broker.state['cicids2017']['processed'], 3)
+                self.assertEqual(mongodb.packet_logs.count_documents({}), 3)
+                self.assertEqual(broker.state['cicids2017']['status'], 'completed')
+        asyncio.run(exercise())
+
+    def test_replay_metadata_converts_display_units_without_changing_model_inputs(self):
+        raw = {'Flow Duration': 250000, 'Destination Port': 443}
+        metadata = traffic.replay_metadata('cicids2017', raw, 5)
+        self.assertEqual(metadata['Flow Duration'], .25)
+        self.assertEqual(raw['Flow Duration'], 250000)
+        self.assertEqual(metadata['replay_row'], 6)
+        self.assertNotIn('Source IP', metadata)
+        self.assertEqual(metadata['Protocol'], 'UNKNOWN')
+        self.assertEqual(traffic.replay_metadata('unsw-nb15', {'dur': .25, 'proto': 'tcp'}, 0)['Flow Duration'], .25)
+
+    def test_reproduced_benchmark_route_is_authenticated_and_preserves_scope(self):
+        path = '/api/model-evaluations/unsw-nb15'
+        self.assertEqual(self.call('GET', path)[0], 401)
+        status, result = self.call('GET', path, token=self.token)
+        self.assertEqual(status, 200)
+        self.assertEqual(result['accuracy'], 68.52)
+        self.assertIn('Official UNSW', result['scope'])
+        self.assertFalse(result['live_approved'])
+        self.assertIn('Random Forest', result['model_name'])
+        self.assertEqual(result['precision'], 50.74)  # macro argmax, not binary threshold precision
+        self.assertEqual(self.call('GET', '/api/model-evaluations/live_network', token=self.token)[0], 422)
+
+    def test_missing_or_corrupt_benchmark_is_explicit_instead_of_legacy_fallback(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(main, 'settings', replace(main.settings, evaluation_dir=Path(directory))):
+            self.assertEqual(self.call('GET', '/api/model-evaluations/cicids2017', token=self.token)[0], 404)
+            report = Path(directory, 'cicids-full-v1/evaluation.json')
+            report.parent.mkdir(); report.write_text('[]')
+            self.assertEqual(self.call('GET', '/api/model-evaluations/cicids2017', token=self.token)[0], 503)
+
+    def test_local_launcher_normalizes_mongo_alias_without_editing_environment(self):
+        from run_local import local_environment
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, '.env')
+            content = 'DATABASE_URL=postgresql://local-example/db\nMONGO_URI=mongodb://local-example\nJWT_SECRET_KEY=test-only\n'
+            path.write_text(content)
+            before = dict(os.environ)
+            result = local_environment(path)
+            self.assertEqual(result['MONGO_URL'], 'mongodb://local-example')
+            self.assertEqual(result['DATABASE_URL'], 'postgresql://local-example/db')
+            self.assertEqual(dict(os.environ), before)
+            self.assertEqual(path.read_text(), content)
 
     def test_slow_viewer_gets_explicit_resync(self):
         broker = traffic.TrafficBroker()

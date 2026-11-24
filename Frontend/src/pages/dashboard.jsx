@@ -30,7 +30,8 @@ const Dashboard = () => {
   const { theme } = useOutletContext() || { theme: 'dark' };
   const isDark = theme === 'dark';
 
-  const { stats, chartData, status, error } = useContext(TrafficContext);
+  const { stats, chartData, status, sourceStatus, error } = useContext(TrafficContext);
+  const sourceActive = !error && ['running', 'telemetry_only'].includes(sourceStatus);
 
   const trueAnomalyCount = stats?.totalDeviations || 0;
 
@@ -119,10 +120,10 @@ const Dashboard = () => {
 
         <div className={`flex items-center gap-2.5 px-3.5 py-1.5 rounded-full backdrop-blur-md ${insetMaterial}`}>
           <span className="relative flex h-2 w-2">
-            <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-            <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
+            {sourceActive && <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>}
+            <span className={`relative inline-flex rounded-full h-2 w-2 ${sourceActive ? 'bg-emerald-500' : 'bg-amber-500'}`}></span>
           </span>
-          <span className="text-[12px] font-medium tracking-tight text-emerald-600 dark:text-emerald-400">
+          <span className={`text-[12px] font-medium tracking-tight ${sourceActive ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-500'}`}>
             {error ? 'Monitoring data unavailable' : status}
           </span>
         </div>
@@ -261,7 +262,7 @@ const Dashboard = () => {
 
           <div className="pt-2">
             <span className={`text-[11px] font-mono ${textMuted} flex items-center gap-1.5`}>
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 inline-block"></span>
+              <span className={`w-1.5 h-1.5 rounded-full inline-block ${sourceActive ? 'bg-emerald-500' : 'bg-amber-500'}`}></span>
               {status}
             </span>
           </div>

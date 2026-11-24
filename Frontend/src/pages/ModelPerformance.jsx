@@ -1,7 +1,6 @@
 import { apiFetch } from '../services/api';
-import { useState, useEffect, useContext } from 'react';
+import { useState, useEffect } from 'react';
 import { useOutletContext } from 'react-router-dom';
-import { TrafficContext } from '../context/traffic';
 import { motion } from 'framer-motion';
 
 const fadeInUp = {
@@ -13,28 +12,32 @@ const fadeInUp = {
 const ModelPerformance = () => {
   const { theme } = useOutletContext() || { theme: 'dark' };
   const isDark = theme === 'dark';
-  const { selectedDataset, setSelectedDataset } = useContext(TrafficContext);
+  const [selectedDataset, setSelectedDataset] = useState('cicids2017');
 
   const [metrics, setMetrics] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
 
   useEffect(() => {
+    const controller = new AbortController();
     const fetchMetrics = async () => {
       setLoading(true);
+      setMetrics(null);
+      setError('');
       try {
-        const response = await apiFetch(`/api/model-metrics/${selectedDataset}`);
+        const response = await apiFetch(`/api/model-evaluations/${selectedDataset}`, { signal: controller.signal });
         if (!response.ok) throw new Error("Metrics file not found");
         const data = await response.json();
-        setMetrics(data);
+        if (!controller.signal.aborted) setMetrics(data);
       } catch (err) {
-        console.error("Failed to load model metrics:", err);
-        setMetrics(null);
+        if (!controller.signal.aborted) setError(err.message);
       } finally {
-        setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       }
     };
 
     fetchMetrics();
+    return () => controller.abort();
   }, [selectedDataset]);
 
   // Surface Tokens
@@ -51,7 +54,7 @@ const ModelPerformance = () => {
       <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
         <div>
           <h2 className={`text-[24px] font-semibold tracking-tight ${textPrimary}`}>AI Model Performance & Analytics</h2>
-          <p className={`text-[13px] ${textMuted} mt-0.5`}>Evaluation benchmarks, validation scores, and classification reports (Section 8)</p>
+          <p className={`text-[13px] ${textMuted} mt-0.5`}>Reproduced CSV benchmarks and per-class results; separate from live detection</p>
         </div>
 
         <div className={`flex items-center gap-2 p-1.5 rounded-xl ${isDark ? 'bg-white/5' : 'bg-black/5'}`}>
@@ -63,7 +66,7 @@ const ModelPerformance = () => {
                 : 'border-transparent text-[#86868B] hover:text-[#1D1D1F] dark:text-[#9A9A97] dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/5'
             }`}
           >
-            CICIDS2017 (Random Forest)
+            CICIDS2017 benchmark
           </button>
           <button
             onClick={() => setSelectedDataset('unsw-nb15')}
@@ -73,18 +76,20 @@ const ModelPerformance = () => {
                 : 'border-transparent text-[#86868B] hover:text-[#1D1D1F] dark:text-[#9A9A97] dark:hover:text-white hover:bg-black/5 dark:hover:bg-white/5'
             }`}
           >
-            UNSW-NB15 (XGBoost)
+            UNSW-NB15 benchmark
           </button>
         </div>
       </div>
+
+      {error && <p role="alert" className="text-amber-500">{error}</p>}
 
       {/* METRIC CARDS ROW */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         {[
           { label: 'Model Name', value: metrics?.model_name || 'Classifier', sub: metrics?.dataset || selectedDataset },
-          { label: 'Overall Accuracy', value: metrics ? `${metrics.accuracy}%` : 'Unavailable', sub: 'Legacy saved benchmark' },
-          { label: 'Precision Rate', value: metrics ? `${metrics.precision}%` : 'Unavailable', sub: 'Evaluation not reproduced' },
-          { label: 'Recall Rate', value: metrics ? `${metrics.recall}%` : 'Unavailable', sub: 'Evaluation not reproduced' },
+          { label: 'Overall Accuracy', value: metrics ? `${metrics.accuracy.toFixed(2)}%` : 'Unavailable', sub: 'CSV multiclass argmax accuracy' },
+          { label: 'Precision Rate', value: metrics ? `${metrics.precision.toFixed(2)}%` : 'Unavailable', sub: 'Macro average across classes' },
+          { label: 'Recall Rate', value: metrics ? `${metrics.recall.toFixed(2)}%` : 'Unavailable', sub: 'Macro average across classes' },
         ].map((card, i) => (
           <motion.div
             {...fadeInUp}
@@ -107,7 +112,7 @@ const ModelPerformance = () => {
       <motion.div {...fadeInUp} transition={{ delay: 0.4 }} className={`${cardMaterial} overflow-hidden w-full max-w-full`}>
         <div className={`px-6 py-4 border-b ${isDark ? 'border-white/[0.07] bg-white/[0.01]' : 'border-black/[0.05] bg-black/[0.01]'}`}>
           <h3 className={`text-[15px] font-semibold tracking-tight ${textPrimary}`}>Per-Class Performance Breakdown</h3>
-          <p className="text-sm apple-text-muted">Saved benchmark; training and evaluation have not been reproduced.</p>
+          <p className="text-sm apple-text-muted">{metrics ? `${metrics.scope} · ${metrics.rows.toLocaleString()} rows. ${metrics.deployment}.` : 'Loading the reproduced benchmark report.'}</p>
         </div>
 
         <div className="w-full overflow-x-auto">
@@ -129,9 +134,9 @@ const ModelPerformance = () => {
                 Object.entries(metrics.classes).map(([className, scores], index) => (
                   <tr key={index} className={`transition-colors ${isDark ? 'hover:bg-white/[0.04]' : 'hover:bg-black/[0.02]'}`}>
                     <td className={`p-4 font-semibold ${textPrimary}`}>{className}</td>
-                    <td className={`p-4 font-mono ${textMuted}`}>{scores.precision}</td>
-                    <td className={`p-4 font-mono ${textMuted}`}>{scores.recall}</td>
-                    <td className="p-4 font-mono font-bold text-[#0071E3] dark:text-indigo-400">{scores.f1_score}</td>
+                    <td className={`p-4 font-mono ${textMuted}`}>{scores.precision.toFixed(2)}%</td>
+                    <td className={`p-4 font-mono ${textMuted}`}>{scores.recall.toFixed(2)}%</td>
+                    <td className="p-4 font-mono font-bold text-[#0071E3] dark:text-indigo-400">{scores.f1_score.toFixed(2)}%</td>
                   </tr>
                 ))
               )}

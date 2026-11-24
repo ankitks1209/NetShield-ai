@@ -30,6 +30,7 @@ class Settings:
     zeek_stale_seconds: int
     flow_model_mode: str = 'disabled'
     flow_model_dir: Path | None = None
+    evaluation_dir: Path = BACKEND_DIR.parent / 'ml/artifacts'
 
 def load_settings():
     secret = required('JWT_SECRET_KEY')
@@ -65,6 +66,7 @@ def load_settings():
         Path(os.getenv('ZEEK_LOG_PATH', '/var/log/zeek/conn.log')),
         sources, interval, sensor_id, stale_seconds, flow_model_mode,
         Path(flow_model_dir) if flow_model_dir else None,
+        Path(os.getenv('EVALUATION_DIR', str(BACKEND_DIR.parent / 'ml/artifacts'))),
     )
 
 settings = load_settings()

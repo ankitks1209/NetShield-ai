@@ -1,10 +1,11 @@
 import { apiFetch } from '../services/api';
-import { useState, useEffect, Fragment } from 'react';
+import { useState, useEffect, useContext, Fragment } from 'react';
 import { Chart as ChartJS, CategoryScale, LinearScale, BarElement, PointElement, LineElement, Title, Tooltip, Legend, Filler } from 'chart.js';
 import { Bar, Line } from 'react-chartjs-2';
 import { useOutletContext } from 'react-router-dom';
 import { motion, AnimatePresence } from 'framer-motion';
 import FluidSheet from '../components/FluidSheet';
+import { TrafficContext } from '../context/traffic';
 
 ChartJS.register(CategoryScale, LinearScale, BarElement, PointElement, LineElement, Title, Tooltip, Legend, Filler);
 
@@ -19,10 +20,12 @@ const ThreatDetection = () => {
   const { theme } = useOutletContext() || { theme: 'dark' };
   const isDark = theme === 'dark';
 
-  const [liveThreats, setLiveThreats] = useState([]);
+  const { stats, statsLoaded, anomalies, alertsLoaded, setAnomalies, error: trafficError } = useContext(TrafficContext);
+  const liveThreats = anomalies.slice(0, 10);
+  const uniqueActorCount = new Set(anomalies.map(threat => threat.source).filter(source => source && source !== 'Unknown' && source !== 'Replay dataset')).size;
   const [errorMessage, setErrorMessage] = useState('');
-  const [stats, setStats] = useState({ riskScore: 0, totalDeviations: 0 });
-  const [uniqueActorCount, setUniqueActorCount] = useState(0);
+  const [coreError, setCoreError] = useState('');
+  const [matrixLoaded, setMatrixLoaded] = useState(false);
 
   const [chartData, setChartData] = useState(null);
   const [availableTypes, setAvailableTypes] = useState([]);
@@ -64,7 +67,7 @@ const ThreatDetection = () => {
         }
         throw new Error("Users endpoint not ready");
       } catch (error) {
-        console.warn("Using mock team data:", error.message);
+        console.warn("Team roster unavailable:", error.message);
         setTeamMembers(['Unassigned']);
       }
     };
@@ -72,43 +75,36 @@ const ThreatDetection = () => {
   }, []);
 
   useEffect(() => {
+    const controller = new AbortController();
+    let busy = false;
     const fetchCoreSOCData = async () => {
+      if (busy) return;
+      busy = true;
       try {
-        const statsRes = await apiFetch('/api/network/stats');
-        const statsData = await statsRes.json();
-        if (statsData.status === 'success') setStats(statsData);
-
-        const alertsRes = await apiFetch('/api/alerts');
-        const alertsData = await alertsRes.json();
-        if (alertsData.status === 'success') {
-          setLiveThreats(alertsData.alerts.slice(0, 10));
-          const allUniqueIPs = new Set(
-            alertsData.alerts.map(t => t.source).filter(src => src && src !== 'Unknown' && src !== '-')
-          );
-          setUniqueActorCount(allUniqueIPs.size);
-        }
-
-        const matrixRes = await apiFetch('/api/alerts/matrix');
+        const matrixRes = await apiFetch('/api/alerts/matrix', { signal: controller.signal });
         const matrixData = await matrixRes.json();
+        if (controller.signal.aborted) return;
         if (matrixData.status === 'success') {
           setHeatmapAssets([...matrixData.assets, '-', '-', '-'].slice(0, 3));
           setHeatmapVectors([...matrixData.vectors, '-', '-', '-'].slice(0, 3));
           setHeatmapProbabilities(Array.from({length: 3}, (_, i) => Array.from({length: 3}, (_, j) => matrixData.matrix[i]?.[j] ?? 0)));
+          setMatrixLoaded(true);
         }
 
-        const forecastRes = await apiFetch('/api/alerts/forecast');
+        const forecastRes = await apiFetch('/api/alerts/forecast', { signal: controller.signal });
         const forecastData = await forecastRes.json();
         if (forecastData.status === 'success') {
           setTrajectoryLabels(forecastData.labels);
           setTrajectoryPoints(forecastData.data);
         }
+        setCoreError('');
       } catch (error) {
-        console.error("Backend Sync Error:", error);
-      }
+        if (error.name !== 'AbortError') setCoreError(error.message);
+      } finally { busy = false; }
     };
     fetchCoreSOCData();
     const interval = setInterval(fetchCoreSOCData, 5000);
-    return () => clearInterval(interval);
+    return () => { controller.abort(); clearInterval(interval); };
   }, []);
 
   useEffect(() => {
@@ -142,7 +138,7 @@ const ThreatDetection = () => {
         body: JSON.stringify({ [field]: value })
       });
       const data = await response.json();
-      setLiveThreats(prev => prev.map(item => item.id === alertId ? data.incident : item));
+      setAnomalies(prev => prev.map(item => item.id === alertId ? data.incident : item));
     } catch (error) {
       setErrorMessage(error.message);
     }
@@ -233,19 +229,21 @@ const ThreatDetection = () => {
           <div className="flex flex-col">
             <span className={`text-[11px] ${isDark ? 'text-red-400/80' : 'text-red-600'} uppercase tracking-wider font-bold`}>Global Risk Score</span>
             <div className="flex items-baseline gap-1">
-              <span className={`text-[24px] font-bold ${isDark ? 'text-red-400' : 'text-red-600'} leading-none tracking-tight`}>{stats.riskScore || '--'}</span>
+              <span className={`text-[24px] font-bold ${isDark ? 'text-red-400' : 'text-red-600'} leading-none tracking-tight`}>{statsLoaded ? stats.riskScore : '…'}</span>
               <span className={`text-[13px] ${isDark ? 'text-red-400/60' : 'text-red-500/60'}`}>/100</span>
             </div>
           </div>
         </div>
       </div>
 
+      {(trafficError || coreError) && <p role="alert" className="text-amber-500 text-sm">{trafficError || coreError}. Previously loaded values may be stale.</p>}
+
       {/* METRICS GRID */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
         {[
-          { label: 'Total Logged Threats', value: stats.totalDeviations.toString(), subtext: 'Persisted in Database' },
-          { label: 'Active Threat Actors', value: uniqueActorCount.toString(), subtext: 'Unique IPs identified' },
-          { label: 'Most Vulnerable Asset', value: heatmapAssets[0] !== '-' ? heatmapAssets[0] : 'None', subtext: 'Highest attack volume' },
+          { label: 'Total Logged Threats', value: statsLoaded ? stats.totalDeviations.toString() : 'Loading…', subtext: 'All saved incidents; simulations excluded' },
+          { label: 'Recent Incident Sources', value: alertsLoaded ? uniqueActorCount.toString() : 'Loading…', subtext: 'Distinct sources in the latest 100 incidents' },
+          { label: 'Most Recorded Source', value: matrixLoaded ? heatmapAssets[0] !== '-' ? heatmapAssets[0] : 'None' : 'Loading…', subtext: 'Highest observed incident volume' },
           { label: 'Auto-Mitigation', value: 'Unavailable', subtext: 'Automatic response not supported' },
         ].map((metric, i) => (
           <motion.div {...fadeInUp} key={i} className={`${cardMaterial} p-5 flex flex-col justify-between hover:scale-[1.01] transition-transform`}>
@@ -264,7 +262,7 @@ const ThreatDetection = () => {
           <div className="flex justify-between items-center mb-6">
             <h3 className={`text-[15px] font-semibold tracking-tight ${textPrimary}`}>Observed Attack Distribution</h3>
             <span className={`text-[11px] ${textMuted} px-2.5 py-1 font-medium rounded-md ${isDark ? 'bg-white/[0.03] border border-white/[0.05]' : 'bg-black/[0.02] border border-black/[0.04]'}`}>
-              Synced w/ MongoDB
+              {coreError ? 'Data unavailable' : matrixLoaded ? 'Recorded incidents' : 'Loading…'}
             </span>
           </div>
 

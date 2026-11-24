@@ -39,6 +39,7 @@ services:
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
       MODEL_DIR: /models
       DATA_DIR: /data
+      EVALUATION_DIR: /evaluations
       MONITORING_DATASETS: ${MONITORING_DATASETS:-}
       REPLAY_INTERVAL_SECONDS: ${REPLAY_INTERVAL_SECONDS:-1}
       SECURITY_WEBHOOK_URL: ${SECURITY_WEBHOOK_URL:-}
@@ -76,6 +77,7 @@ services:
           create_host_path: false
       - ./backend/cicids_metrics.json:/models/cicids_metrics.json:ro
       - ./backend/unsw_metrics.json:/models/unsw_metrics.json:ro
+      - ./ml/artifacts:/evaluations:ro
     depends_on:
       postgres:
         condition: service_healthy

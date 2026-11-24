@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import logging
+import math
 
 import pandas as pd
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
@@ -26,6 +27,23 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 SOURCES = {'cicids2017': 'cicids2017_clean.csv', 'unsw-nb15': 'unsw_nb15_clean.csv'}
 
+def replay_metadata(dataset, raw, row_index):
+    """Display only measured CSV metadata; retain original units for inference.
+
+    CICFlowMeter Flow Duration is microseconds (BasicFlow.dumpFlowBasedFeatures).
+    The ML CSVs omit endpoint IPs; never fabricate endpoints for the UI.
+    """
+    def measured(value):
+        try:
+            number = float(value)
+            return number if math.isfinite(number) and number >= 0 else None
+        except (ValueError, TypeError, OverflowError): return None
+    duration = measured(raw.get('dur' if dataset == 'unsw-nb15' else 'Flow Duration'))
+    if duration is not None and dataset == 'cicids2017': duration /= 1_000_000
+    return {'Flow Duration': duration, 'Protocol': str(raw.get('proto', 'UNKNOWN')).upper(),
+            'Destination Port': measured(raw.get('Destination Port')), 'service': raw.get('service'),
+            'replay_row': row_index + 1, 'duration_unit': 'seconds', 'endpoint_availability': 'Not present in this replay CSV'}
+
 def check_socket_token(token):
     with SessionLocal() as db:
         authenticate_token(token, db)
@@ -34,11 +52,15 @@ class TrafficBroker:
     def __init__(self):
         self.subscribers = {name: set() for name in (*SOURCES, 'live_network')}
         self.tasks = {}
+        self.control_lock = asyncio.Lock()
         self.health = SensorHealth(settings)
         self.state = {name: {'status': 'disabled', 'processed': 0, 'last_event_at': None} for name in self.subscribers}
 
     def snapshot(self):
         states = {name: dict(state) for name, state in self.state.items()}
+        for name, state in states.items():
+            state['running'] = name in self.tasks and not self.tasks[name].done()
+            state['start_blocked_reason'] = self.start_blocked_reason(name)
         live = states['live_network']
         if 'live_network' in self.tasks or live['status'] != 'disabled':
             live['capture_health'] = self.health.snapshot()
@@ -56,11 +78,39 @@ class TrafficBroker:
 
     async def start(self):
         for dataset in settings.monitoring_datasets:
-            if dataset not in self.tasks:
-                self.tasks[dataset] = asyncio.create_task(self.supervise(dataset))
-                if dataset == 'live_network':
-                    for kind in ['stats', 'capture_loss']:
-                        self.tasks[f'health:{kind}'] = asyncio.create_task(self.health.follow(kind))
+            await self.start_source(dataset, check_ready=False)
+
+    def start_blocked_reason(self, dataset):
+        if dataset == 'live_network':
+            return None if settings.zeek_log.is_file() else 'Zeek is not connected. Start the sensor and configure its connection-log path first.'
+        if not (settings.data_dir / SOURCES[dataset]).is_file():
+            return 'The replay CSV is missing from the configured data directory.'
+        if dataset not in detector.engines:
+            return 'The replay classifier is unavailable. Check the backend model setup.'
+        return None
+
+    async def start_source(self, dataset, check_ready=True):
+        if dataset not in self.state: raise ValueError('Unsupported monitoring source')
+        async with self.control_lock:
+            if dataset in self.tasks and not self.tasks[dataset].done(): return
+            if check_ready and (reason := self.start_blocked_reason(dataset)):
+                raise ValueError(reason)
+            self.state[dataset].update(status='starting', error=None)
+            self.tasks[dataset] = asyncio.create_task(self.supervise(dataset))
+            if dataset == 'live_network':
+                for kind in ['stats', 'capture_loss']:
+                    self.tasks[f'health:{kind}'] = asyncio.create_task(self.health.follow(kind))
+            self.publish(dataset, {'type': 'source_status', 'active_dataset': dataset, **self.state[dataset]})
+
+    async def stop_source(self, dataset):
+        if dataset not in self.state: raise ValueError('Unsupported monitoring source')
+        async with self.control_lock:
+            keys = [dataset] + ([f'health:{kind}' for kind in ['stats', 'capture_loss']] if dataset == 'live_network' else [])
+            tasks = [self.tasks.pop(key) for key in keys if key in self.tasks]
+            for task in tasks: task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self.state[dataset].update(status='stopped', error=None)
+            self.publish(dataset, {'type': 'source_status', 'active_dataset': dataset, **self.state[dataset]})
 
     async def supervise(self, dataset):
         delay = 1
@@ -127,9 +177,13 @@ class TrafficBroker:
             stat = path.stat()
             model = detector.engines.get(dataset)
             source_version = f'{dataset}:{stat.st_size}:{stat.st_mtime_ns}:{model.version if model else "offline"}'
+            # Runtime stop/start resumes this source rather than replaying its
+            # beginning. Durable event IDs also make a crash/retry idempotent.
+            resume = state.get('next_row_index', 0) if state.get('source_version') == source_version else 0
+            state.update(source_version=source_version, next_row_index=resume)
             # Chunk loading and model/database work stay outside the event loop.
-            reader = pd.read_csv(path, chunksize=200)
-            row_index = 0
+            reader = pd.read_csv(path, chunksize=200, skiprows=range(1, resume + 1))
+            row_index = resume
             try:
                 while True:
                     chunk = await asyncio.to_thread(next, reader, None)
@@ -138,14 +192,16 @@ class TrafficBroker:
                         raw = {key.strip(): value for key, value in row.to_dict().items()}
                         features = {key: value for key, value in raw.items() if key not in {'Label', 'label', 'attack_cat'}}
                         event_id = hashlib.sha256(f'{source_version}:{row_index}'.encode()).hexdigest()
+                        metadata = replay_metadata(dataset, raw, row_index)
                         try:
-                            result = await asyncio.to_thread(process_detection, dataset, features, 'Replay dataset', event_id, 'replay')
+                            result = await asyncio.to_thread(process_detection, dataset, features, 'Replay dataset', event_id, 'replay', metadata=metadata)
                         except (InvalidFeatures, ModelUnavailable) as exc:
-                            result = {**unknown_result(dataset, exc), 'event_id': event_id, 'dataset_used': dataset}
+                            result = {**unknown_result(dataset, exc), **metadata, 'event_id': event_id, 'dataset_used': dataset}
                             await asyncio.to_thread(log_packet_to_db, result)
-                        result.update(active_dataset=dataset, Protocol=str(raw.get('proto', 'UNKNOWN')).upper())
+                        result.update(active_dataset=dataset)
                         self.record(dataset, result)
                         row_index += 1
+                        state['next_row_index'] = row_index
                         await asyncio.sleep(settings.replay_interval)
             finally:
                 reader.close()

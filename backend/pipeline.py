@@ -7,8 +7,9 @@ from mongodb import log_packet_to_db, log_anomaly_to_db
 
 logger = logging.getLogger(__name__)
 
-def process_detection(dataset, features, source='Replay dataset', event_id=None, source_mode='replay', simulated=False):
+def process_detection(dataset, features, source='Replay dataset', event_id=None, source_mode='replay', simulated=False, metadata=None):
     result = detector.predict(dataset, features)
+    if metadata: result.update(metadata)
     return persist_detection(result, source, event_id, source_mode, simulated)
 
 def persist_detection(result, source, event_id=None, source_mode='api', simulated=False):
