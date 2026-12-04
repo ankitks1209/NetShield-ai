@@ -77,6 +77,8 @@ The newly trained full-feature CSV models are benchmark artifacts only. The exis
 
 ## Branch and pull-request workflow
 
+For a new Codex account or chat, open this same project folder and read [AGENTS.md](AGENTS.md) and [HANDOFF.md](HANDOFF.md) first. The handoff preserves the current engineering context, checkpoints, local-only prerequisites, verification limits, and the exact next task without depending on chat-history access.
+
 All upgrades after `pre-improvements-2026-11-01` are on `codex/product-improvements`; `main` retains the pre-upgrade code. Repository instructions in `AGENTS.md` require a feature branch, validation, a checkpoint, and a PR against `main` before integration. New branches use `codex/`. Merge only after review and explicit user direction.
 
 ### Docker deployment
